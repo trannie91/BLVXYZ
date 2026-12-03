@@ -12,10 +12,12 @@ class BLVXYZPlugin : Plugin() {
 
         // Đăng ký đầy đủ các Extractor chuyên dụng lọc chuẩn >= 1080p FHD
         registerExtractorAPI(SSPlayExtractor())
-        registerExtractorAPI(DailymotionExtractor())
         registerExtractorAPI(OkRuExtractor())
+        registerExtractorAPI(SixEClubExtractor())
+        registerExtractorAPI(DailymotionExtractor())
         registerExtractorAPI(VkExtractor())
         registerExtractorAPI(OdyseeExtractor())
+        registerExtractorAPI(DTubeExtractor())
         registerExtractorAPI(RumbleExtractor())
         registerExtractorAPI(AbyssExtractor())
     }
