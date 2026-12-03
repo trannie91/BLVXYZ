@@ -149,14 +149,14 @@ class VkExtractor : ExtractorApi() {
             if (foundAny) return
         }
 
-        // Fallback WebViewResolver cho vkvideo.ru dạng player SPA mới
+        // Fallback WebViewResolver cho vkvideo.ru dạng player SPA mới & JS Redirect Challenge
         if (!foundAny) {
             try {
                 val resolver = WebViewResolver(
-                    interceptUrl = Regex("""(?:\.m3u8|url1080|type=1080|vkuservideo)"""),
-                    additionalUrls = listOf(Regex("""https?://[^\s"']+\.m3u8[^\s"']*""")),
+                    interceptUrl = Regex("""(?:\.m3u8|url1080|type=5|vkuser(?:video|live)?|mycdn\.me)"""),
+                    additionalUrls = listOf(Regex("""https?://[^\s"']+\.(?:m3u8|mp4)[^\s"']*""")),
                     userAgent = userAgent,
-                    timeout = 12_000L
+                    timeout = 14_000L
                 )
                 val intercepted = app.get(
                     targetUrl,
@@ -165,6 +165,24 @@ class VkExtractor : ExtractorApi() {
                 ).url
                 if (intercepted.contains(".m3u8")) {
                     checkAndEmitHls1080(intercepted, targetUrl, callback)
+                } else if (
+                    intercepted != targetUrl &&
+                    (intercepted.contains("type=5") ||
+                        intercepted.contains("url1080") ||
+                        (intercepted.contains(".mp4") && !Regex("""(?:144|240|360|480|720|type=[0-3]\b)""").containsMatchIn(intercepted)))
+                ) {
+                    callback.invoke(
+                        newExtractorLink(
+                            source = name,
+                            name = "Server VK - 1080p FHD",
+                            url = intercepted,
+                            type = ExtractorLinkType.VIDEO
+                        ) {
+                            this.quality = Qualities.P1080.value
+                            this.referer = "https://vk.com/"
+                            this.headers = mapOf("Referer" to "https://vk.com/", "User-Agent" to userAgent)
+                        }
+                    )
                 }
             } catch (_: Throwable) {}
         }
