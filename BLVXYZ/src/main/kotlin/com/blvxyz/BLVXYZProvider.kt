@@ -414,7 +414,7 @@ class BLVXYZProvider : MainAPI() {
                 ).text
 
                 val epArray = JSONArray(epResText)
-                val serverTagNames = setOf("SS", "DL", "OK", "VK", "HX", "GD", "FULL", "RM", "OD")
+                val serverTagNames = setOf("SS", "DL", "OK", "VK", "HX", "GD", "FULL", "RM", "OD", "6E", "DT", "RU")
 
                 // Nhóm các tập theo (season_number, epKey) để gom tất cả server của cùng 1 tập lại
                 data class EpServerEntry(val id: Int, val provider: String, val label: String, val priority: Int)
@@ -435,7 +435,7 @@ class BLVXYZProvider : MainAPI() {
 
                     // Chuẩn hóa key tập: nếu tên là mã server (DL, OK, HX, Full...) hoặc movie type=movie với tên server -> gom vào Full (epKey = "FULL")
                     val upperName = epNameRaw.uppercase()
-                    val isServerTag = upperName in serverTagNames || epSlugRaw in listOf("full", "tap-dl", "tap-ok", "tap-hx", "tap-vk", "tap-ss")
+                    val isServerTag = upperName in serverTagNames || epSlugRaw in listOf("full", "tap-dl", "tap-ok", "tap-hx", "tap-vk", "tap-ss", "tap-6e", "tap-dt", "tap-ru")
                     val normalizedKey = when {
                         isServerTag -> "FULL"
                         else -> {
@@ -565,6 +565,82 @@ class BLVXYZProvider : MainAPI() {
         return null
     }
 
+    private fun decodeXorEncryptedUrl(hex: String, key: String = "mySecretKey2024"): String {
+        if (hex.isEmpty() || hex.length % 2 != 0) return ""
+        return try {
+            val sb = StringBuilder()
+            for (i in 0 until hex.length / 2) {
+                val byteVal = hex.substring(i * 2, i * 2 + 2).toInt(16)
+                val keyChar = key[i % key.length].code
+                sb.append((byteVal xor keyChar).toChar())
+            }
+            sb.toString().trim()
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    private suspend fun verifyAndEmitDirectM3u8(
+        m3u8Url: String,
+        serverLabel: String,
+        watchRef: String,
+        fhdCallback: (ExtractorLink) -> Unit
+    ) {
+        try {
+            val m3u8Text = app.get(
+                m3u8Url,
+                headers = mapOf("Referer" to watchRef, "User-Agent" to userAgent)
+            ).text
+            if (!m3u8Text.contains("#EXTM3U")) return
+
+            var finalUrl = m3u8Url
+            var qualityVal = Qualities.P1080.value
+            var qualityTag = "1080p"
+
+            if (m3u8Text.contains("#EXT-X-STREAM-INF")) {
+                val lines = m3u8Text.lines()
+                var bestHeight = 0
+                var bestSub: String? = null
+                for (i in lines.indices) {
+                    val line = lines[i].trim()
+                    if (line.startsWith("#EXT-X-STREAM-INF")) {
+                        val nextUrl = lines.getOrNull(i + 1)?.trim() ?: continue
+                        if (nextUrl.isEmpty() || nextUrl.startsWith("#")) continue
+                        val h = Regex("""RESOLUTION=\d+x(\d+)""").find(line)?.groupValues?.get(1)?.toIntOrNull()
+                            ?: Regex("""NAME=["']?(\d+)p?["']?""").find(line)?.groupValues?.get(1)?.toIntOrNull()
+                            ?: 0
+                        if (h >= 1080 && h > bestHeight) {
+                            bestHeight = h
+                            bestSub = if (nextUrl.startsWith("http")) nextUrl else java.net.URL(java.net.URL(m3u8Url), nextUrl).toString()
+                        }
+                    }
+                }
+                if (bestSub == null) return
+                finalUrl = bestSub
+                if (bestHeight >= 2160) {
+                    qualityVal = Qualities.P2160.value
+                    qualityTag = "2160p"
+                } else if (bestHeight >= 1440) {
+                    qualityVal = Qualities.P1440.value
+                    qualityTag = "1440p"
+                }
+            }
+
+            fhdCallback.invoke(
+                newExtractorLink(
+                    source = name,
+                    name = "$serverLabel - $qualityTag FHD (HLS)",
+                    url = finalUrl,
+                    type = ExtractorLinkType.M3U8
+                ) {
+                    this.quality = qualityVal
+                    this.referer = watchRef
+                    this.headers = mapOf("Referer" to watchRef, "User-Agent" to userAgent)
+                }
+            )
+        } catch (_: Throwable) {}
+    }
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -609,18 +685,22 @@ class BLVXYZProvider : MainAPI() {
             val epId = s.optInt("id", 0)
             val provider = s.optString("provider", "other").lowercase()
             val label = s.optString("label", "Server")
+            val labelLower = label.lowercase()
             if (epId <= 0) continue
 
-            // Thứ tự ưu tiên: SSPlay -> OK.ru -> VK -> Dailymotion -> Odysee -> Rumble -> Abyss -> Khác
+            // Thứ tự ưu tiên (chạy tuần tự):
+            // Server direct nhanh & ổn định lên đầu (SSPlay -> OK.ru -> 6E -> VK -> Dailymotion -> Odysee/DTube)
+            // sau đó mới tới server cần WebViewResolver (Rumble -> Abyss)
             val order = when {
-                provider.contains("ssplay") -> 0
-                provider.contains("ok") -> 1
-                provider.contains("vk") -> 2
-                provider.contains("dailymotion") -> 3
-                provider.contains("odysee") -> 4
-                provider.contains("rumble") -> 5
-                provider.contains("abyss") || provider.contains("other") -> 6
-                else -> 7
+                provider.contains("ssplay") || labelLower.contains("#ss") || labelLower.contains("phụ đề #1") -> 0
+                provider.contains("ok") || labelLower.contains("#ok") -> 1
+                provider.contains("6e") || labelLower.contains("#6e") -> 2
+                provider.contains("vk") || labelLower.contains("#vk") -> 3
+                provider.contains("dailymotion") || labelLower.contains("#dl") -> 4
+                provider.contains("odysee") || labelLower.contains("#od") || provider.contains("dtube") || labelLower.contains("#dt") -> 5
+                provider.contains("rumble") || labelLower.contains("#ru") -> 6
+                provider.contains("abyss") || labelLower.contains("#hx") -> 7
+                else -> 8
             }
             targets.add(ServerTarget(epId, provider, label, order))
         }
@@ -630,6 +710,11 @@ class BLVXYZProvider : MainAPI() {
         // nếu lấy được link >= 1080p FHD hợp lệ thì DỪNG NGAY (không gửi request tới các server còn lại).
         // Chỉ khi Server hiện tại lỗi/die hoặc < 1080p mới tiếp tục thử sang Server kế tiếp.
         for (target in targets.sortedBy { it.order }) {
+            // Khi đang Cast ra Chromecast/TV ngoài, bỏ qua SSPlay local loopback (127.0.0.1) để ưu tiên OK.ru/6E direct HTTPS
+            if (isCasting && (target.provider.contains("ssplay") || target.label.lowercase().contains("#ss"))) {
+                continue
+            }
+
             currentServerFound = false
             try {
                 val resolved = resolveEmbedLinkFromWatchPage(slug, target.id) ?: continue
@@ -641,34 +726,19 @@ class BLVXYZProvider : MainAPI() {
                 when {
                     linkType == "m3u8" || lowerUrl.contains(".m3u8") -> {
                         if (lowerUrl.contains(".m3u8")) {
-                            val m3u8Valid = try {
-                                val m3u8Text = app.get(
-                                    embedUrl,
-                                    headers = mapOf("Referer" to watchRef, "User-Agent" to userAgent)
-                                ).text
-                                if (m3u8Text.contains("#EXT-X-STREAM-INF")) {
-                                    Regex("""RESOLUTION=\d+x(\d+)""").findAll(m3u8Text).any {
-                                        (it.groupValues[1].toIntOrNull() ?: 0) >= 1080
-                                    }
-                                } else {
-                                    m3u8Text.contains("#EXTM3U")
-                                }
-                            } catch (_: Throwable) {
-                                false
-                            }
-                            if (m3u8Valid) {
-                                fhdCallback.invoke(
-                                    newExtractorLink(
-                                        source = name,
-                                        name = "${target.label} - 1080p FHD (HLS)",
-                                        url = embedUrl,
-                                        type = ExtractorLinkType.M3U8
-                                    ) {
-                                        this.quality = Qualities.P1080.value
-                                        this.referer = watchRef
-                                        this.headers = mapOf("Referer" to watchRef, "User-Agent" to userAgent)
-                                    }
-                                )
+                            verifyAndEmitDirectM3u8(embedUrl, target.label, watchRef, fhdCallback)
+                        } else if (lowerUrl.contains("/embed/")) {
+                            // Giải mã encrypted_url của các phim cũ dạng type=m3u8 (api.blvietsub.xyz/embed/{epId})
+                            val embHtml = app.get(
+                                embedUrl,
+                                headers = mapOf("Referer" to watchRef, "User-Agent" to userAgent)
+                            ).text
+                            val encHex = Regex(""""encrypted_url"\s*:\s*"([0-9a-fA-F]+)"""").find(embHtml)?.groupValues?.get(1)
+                            val decodedM3u8 = if (!encHex.isNullOrEmpty()) decodeXorEncryptedUrl(encHex) else ""
+                            if (decodedM3u8.startsWith("http") && decodedM3u8.contains(".m3u8")) {
+                                verifyAndEmitDirectM3u8(decodedM3u8, target.label, embedUrl, fhdCallback)
+                            } else {
+                                loadExtractor(embedUrl, watchRef, subtitleCallback, fhdCallback)
                             }
                         } else {
                             loadExtractor(embedUrl, watchRef, subtitleCallback, fhdCallback)
@@ -677,17 +747,23 @@ class BLVXYZProvider : MainAPI() {
                     lowerUrl.contains("ssplay.net") -> {
                         SSPlayExtractor().getUrl(embedUrl, watchRef, subtitleCallback, fhdCallback)
                     }
-                    lowerUrl.contains("dailymotion.com") || lowerUrl.contains("dai.ly") -> {
-                        DailymotionExtractor().getUrl(embedUrl, watchRef, subtitleCallback, fhdCallback)
-                    }
                     lowerUrl.contains("ok.ru") -> {
                         OkRuExtractor().getUrl(embedUrl, watchRef, subtitleCallback, fhdCallback)
+                    }
+                    lowerUrl.contains("6eclub.tv") -> {
+                        SixEClubExtractor().getUrl(embedUrl, watchRef, subtitleCallback, fhdCallback)
+                    }
+                    lowerUrl.contains("dailymotion.com") || lowerUrl.contains("dai.ly") -> {
+                        DailymotionExtractor().getUrl(embedUrl, watchRef, subtitleCallback, fhdCallback)
                     }
                     lowerUrl.contains("vk.com") || lowerUrl.contains("vkvideo.ru") -> {
                         VkExtractor().getUrl(embedUrl, watchRef, subtitleCallback, fhdCallback)
                     }
                     lowerUrl.contains("odysee.com") -> {
                         OdyseeExtractor().getUrl(embedUrl, watchRef, subtitleCallback, fhdCallback)
+                    }
+                    lowerUrl.contains("d.tube") -> {
+                        DTubeExtractor().getUrl(embedUrl, watchRef, subtitleCallback, fhdCallback)
                     }
                     lowerUrl.contains("rumble.com") -> {
                         RumbleExtractor().getUrl(embedUrl, watchRef, subtitleCallback, fhdCallback)
