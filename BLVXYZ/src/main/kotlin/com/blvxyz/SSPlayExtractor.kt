@@ -7,100 +7,86 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
-import java.io.BufferedInputStream
-import java.io.BufferedOutputStream
-import java.io.ByteArrayOutputStream
-import java.io.InputStream
-import java.net.HttpURLConnection
-import java.net.InetAddress
-import java.net.ServerSocket
-import java.net.Socket
+import okhttp3.Interceptor
+import okhttp3.MediaType
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody
+import okio.Buffer
+import okio.BufferedSource
 import java.net.URL
-import java.net.URLDecoder
-import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
 
 /**
- * Local loopback HLS proxy chạy ngay trong tiến trình Cloudstream (127.0.0.1).
- * Giải quyết triệt để 2 rào cản của SSPlay trên Android ExoPlayer:
- *  1. Playlist .html trả Content-Type: text/html -> chuyển thành .m3u8 (application/vnd.apple.mpegurl).
- *  2. Segment TikTok CDN (/ST/) nhúng header ảnh PNG thật (~364 byte) trước gói MPEG-TS (0x47)
- *     và segment Cloudflare Pages (/SU/) gắn đuôi .png (image/png) -> tự động bóc PNG header
- *     trên luồng stream và trả đúng Content-Type: video/mp2t hoặc video/mp4.
+ * Bộ đệm & chuẩn hóa luồng HLS cho SSPlay:
+ * - Lưu playlist đã viết lại để OkHttpDataSource đọc trực tiếp qua app.baseClient (có DoH DNS & Conscrypt TLS).
+ * - Ghi nhớ độ dài header PNG cần cắt (stripOffset) theo từng URL segment để hỗ trợ cả Range resume của CacheDataSource.
  */
-object SSPlayLocalProxy {
-    private const val UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-    private val PNG_MAGIC = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
-    private val PNG_IEND_CRC = byteArrayOf(
-        0x49, 0x45, 0x4E, 0x44,
-        0xAE.toByte(), 0x42, 0x60, 0x82.toByte()
-    )
+object SSPlayStreamCache {
+    private data class CachedPlaylist(val content: String, val ts: Long)
 
-    private data class CachedText(val text: String, val ts: Long)
-    private val playlistCache = ConcurrentHashMap<String, CachedText>()
+    private val playlists = ConcurrentHashMap<String, CachedPlaylist>()
+    private val stripOffsets = ConcurrentHashMap<String, Int>()
 
-    private var serverSocket: ServerSocket? = null
-    @Volatile
-    private var port: Int = 0
-    private val executor = Executors.newCachedThreadPool()
-
-    @Synchronized
-    fun ensureStarted(): Int {
-        val current = serverSocket
-        if (current != null && !current.isClosed && port > 0) {
-            return port
-        }
-        val ss = ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"))
-        serverSocket = ss
-        port = ss.localPort
-
-        Thread({
-            while (!ss.isClosed) {
-                try {
-                    val client = ss.accept()
-                    executor.execute { handleClient(client) }
-                } catch (_: Throwable) {
-                    if (ss.isClosed) break
-                }
-            }
-        }, "SSPlayLocalProxy-Accept").apply {
-            isDaemon = true
-            start()
-        }
-        return port
-    }
-
-    fun cachePlaylist(url: String, content: String) {
+    fun putPlaylist(cleanUrl: String, rewrittenContent: String) {
         val now = System.currentTimeMillis()
-        if (playlistCache.size > 40) {
-            val expiredKeys = playlistCache.entries
-                .filter { now - it.value.ts > 300_000L }
-                .map { it.key }
-            expiredKeys.forEach { playlistCache.remove(it) }
-            if (playlistCache.size > 40) {
-                playlistCache.keys.firstOrNull()?.let { playlistCache.remove(it) }
+        if (playlists.size > 40) {
+            playlists.entries.filter { now - it.value.ts > 300_000L }.forEach { playlists.remove(it.key) }
+            if (playlists.size > 40) {
+                playlists.keys.firstOrNull()?.let { playlists.remove(it) }
             }
         }
-        playlistCache[url] = CachedText(content, now)
+        playlists[cleanUrl] = CachedPlaylist(rewrittenContent, now)
     }
 
-    fun buildPlaylistProxyUrl(upstreamUrl: String, referer: String = "https://ssplay.net/"): String {
-        val p = ensureStarted()
-        val encU = URLEncoder.encode(upstreamUrl, "UTF-8")
-        val encRef = URLEncoder.encode(referer, "UTF-8")
-        return "http://127.0.0.1:$p/playlist.m3u8?u=$encU&ref=$encRef"
+    fun getPlaylist(cleanUrl: String): String? {
+        val entry = playlists[cleanUrl] ?: return null
+        if (System.currentTimeMillis() - entry.ts > 300_000L) {
+            playlists.remove(cleanUrl)
+            return null
+        }
+        return entry.content
     }
 
-    private fun buildSegProxyUrl(upstreamUrl: String, referer: String, isFmp4: Boolean): String {
-        val p = port
-        val ep = if (isFmp4) "seg.mp4" else "seg.ts"
-        val encU = URLEncoder.encode(upstreamUrl, "UTF-8")
-        val encRef = URLEncoder.encode(referer, "UTF-8")
-        return "http://127.0.0.1:$p/$ep?u=$encU&ref=$encRef"
+    fun putStripOffset(cleanUrl: String, offset: Int) {
+        if (stripOffsets.size > 512) {
+            stripOffsets.clear()
+        }
+        stripOffsets[cleanUrl] = offset
     }
 
-    private fun resolveAbs(baseUrl: String, relative: String): String {
+    fun getStripOffset(cleanUrl: String): Int? = stripOffsets[cleanUrl]
+}
+
+object SSPlayStreamHelper {
+    const val UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    private val PNG_MAGIC = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+    val PNG_IEND_CRC = byteArrayOf(0x49, 0x45, 0x4E, 0x44, 0xAE.toByte(), 0x42, 0x60, 0x82.toByte())
+    private val MARKER_REGEX = Regex("""([?&])(?:blv_ssplay|blv_seg)=[^&]*(&?)""")
+
+    fun stripMarkerParams(rawUrl: String): String {
+        return MARKER_REGEX.replace(rawUrl) { m ->
+            val prefix = m.groupValues[1]
+            val hasAfter = m.groupValues[2].isNotEmpty()
+            when {
+                prefix == "?" && hasAfter -> "?"
+                prefix == "&" && hasAfter -> "&"
+                else -> ""
+            }
+        }
+    }
+
+    fun markUrl(rawUrl: String, key: String, value: String): String {
+        val clean = stripMarkerParams(rawUrl)
+        val sep = if (clean.contains("?")) "&" else "?"
+        return "$clean$sep$key=$value"
+    }
+
+    fun markPlaylistUrl(rawUrl: String): String = markUrl(rawUrl, "blv_ssplay", "1")
+
+    fun resolveAbs(baseUrl: String, relative: String): String {
         val clean = relative.trim().trim('"', '\'')
         if (clean.startsWith("http://") || clean.startsWith("https://")) return clean
         return try {
@@ -110,21 +96,65 @@ object SSPlayLocalProxy {
         }
     }
 
-    private fun parseQuery(rawQuery: String?): Map<String, String> {
-        val map = mutableMapOf<String, String>()
-        if (rawQuery.isNullOrEmpty()) return map
-        for (pair in rawQuery.split("&")) {
-            val idx = pair.indexOf('=')
-            if (idx > 0) {
-                val k = URLDecoder.decode(pair.substring(0, idx), "UTF-8")
-                val v = URLDecoder.decode(pair.substring(idx + 1), "UTF-8")
-                map[k] = v
+    fun rewriteM3u8(rawM3u8: String, sourceUrl: String): String {
+        val isFmp4 = rawM3u8.contains("#EXT-X-MAP", ignoreCase = true)
+        val lines = rawM3u8.lines()
+        val out = StringBuilder()
+
+        for (i in lines.indices) {
+            val trimmed = lines[i].trim()
+            if (trimmed.isEmpty()) continue
+
+            if (trimmed.startsWith("#EXT-X-MAP", ignoreCase = true) || trimmed.startsWith("#EXT-X-KEY", ignoreCase = true)) {
+                val rewritten = Regex("""URI=["']([^"']+)["']""", RegexOption.IGNORE_CASE).replace(trimmed) { m ->
+                    val abs = resolveAbs(sourceUrl, m.groupValues[1])
+                    val marked = markUrl(abs, "blv_seg", "mp4")
+                    """URI="$marked""""
+                }
+                out.append(rewritten).append('\n')
+                continue
             }
+
+            if (trimmed.startsWith("#EXT-X-MEDIA", ignoreCase = true)) {
+                val rewritten = Regex("""URI=["']([^"']+)["']""", RegexOption.IGNORE_CASE).replace(trimmed) { m ->
+                    val abs = resolveAbs(sourceUrl, m.groupValues[1])
+                    val marked = if (abs.contains(".m3u8") || abs.contains("/SU/") || abs.contains("/ST/")) {
+                        markPlaylistUrl(abs)
+                    } else {
+                        markUrl(abs, "blv_seg", if (isFmp4) "mp4" else "ts")
+                    }
+                    """URI="$marked""""
+                }
+                out.append(rewritten).append('\n')
+                continue
+            }
+
+            if (i > 0 && lines[i - 1].trim().startsWith("#EXT-X-STREAM-INF", ignoreCase = true) && !trimmed.startsWith("#")) {
+                val abs = resolveAbs(sourceUrl, trimmed)
+                out.append(markPlaylistUrl(abs)).append('\n')
+                continue
+            }
+
+            if (trimmed.startsWith("#")) {
+                out.append(trimmed).append('\n')
+                continue
+            }
+
+            val abs = resolveAbs(sourceUrl, trimmed)
+            out.append(markUrl(abs, "blv_seg", if (isFmp4) "mp4" else "ts")).append('\n')
         }
-        return map
+        return out.toString()
     }
 
-    private fun findPattern(haystack: ByteArray, length: Int, needle: ByteArray): Int {
+    fun startsWithPng(buf: ByteArray, len: Int): Boolean {
+        if (len < PNG_MAGIC.size) return false
+        for (i in PNG_MAGIC.indices) {
+            if (buf[i] != PNG_MAGIC[i]) return false
+        }
+        return true
+    }
+
+    fun findPattern(haystack: ByteArray, length: Int, needle: ByteArray): Int {
         if (length < needle.size) return -1
         outer@ for (i in 0..(length - needle.size)) {
             for (j in needle.indices) {
@@ -135,15 +165,7 @@ object SSPlayLocalProxy {
         return -1
     }
 
-    private fun startsWithPng(buf: ByteArray, len: Int): Boolean {
-        if (len < PNG_MAGIC.size) return false
-        for (i in PNG_MAGIC.indices) {
-            if (buf[i] != PNG_MAGIC[i]) return false
-        }
-        return true
-    }
-
-    private fun computeStripOffset(buf: ByteArray, len: Int, isTs: Boolean): Int {
+    fun computeStripOffset(buf: ByteArray, len: Int, isTs: Boolean): Int {
         if (!startsWithPng(buf, len)) return 0
         val iendIdx = findPattern(buf, len, PNG_IEND_CRC)
         if (iendIdx < 0) return 0
@@ -162,280 +184,314 @@ object SSPlayLocalProxy {
         return offset
     }
 
-    private fun readInitialChunk(input: InputStream, maxBytes: Int): Pair<ByteArray, Int> {
-        val buf = ByteArray(maxBytes)
-        var total = 0
-        while (total < maxBytes) {
-            val n = input.read(buf, total, maxBytes - total)
-            if (n <= 0) break
-            total += n
-            // Đủ 8KB hoặc đã thấy hết header PNG (hoặc không phải PNG ngay từ 16 byte đầu)
-            if (total >= 16 && !startsWithPng(buf, total)) break
-            if (total >= 64 && findPattern(buf, total, PNG_IEND_CRC) >= 0) break
+    fun detectMime(buf: ByteArray, len: Int, offset: Int, isTsHint: Boolean): String {
+        if (offset < len && buf[offset] == 0x47.toByte()) {
+            return "video/mp2t"
         }
-        return buf to total
-    }
-
-    private fun fetchTextUpstream(targetUrl: String, ref: String): String {
-        val now = System.currentTimeMillis()
-        val cached = playlistCache[targetUrl]
-        if (cached != null && now - cached.ts < 300_000L) {
-            return cached.text
+        if (offset + 8 <= len) {
+            val tag = String(buf, offset + 4, 4, Charsets.US_ASCII)
+            if (tag in listOf("ftyp", "styp", "sidx", "moof", "free", "mdat")) {
+                return "video/mp4"
+            }
         }
-        val conn = (URL(targetUrl).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 12_000
-            readTimeout = 20_000
-            instanceFollowRedirects = true
-            setRequestProperty("User-Agent", UA)
-            setRequestProperty("Referer", ref)
-            setRequestProperty("Origin", "https://ssplay.net")
-        }
-        return try {
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
-            if (code in 200..299 && text.contains("#EXTM3U")) {
-                cachePlaylist(targetUrl, text)
-            }
-            text
-        } finally {
-            conn.disconnect()
-        }
-    }
-
-    private fun rewriteM3u8(rawM3u8: String, sourceUrl: String, ref: String): String {
-        val isFmp4 = rawM3u8.contains("#EXT-X-MAP", ignoreCase = true)
-        val lines = rawM3u8.lines()
-        val out = StringBuilder()
-
-        for (i in lines.indices) {
-            val rawLine = lines[i]
-            val trimmed = rawLine.trim()
-            if (trimmed.isEmpty()) continue
-
-            if (trimmed.startsWith("#EXT-X-MAP", ignoreCase = true) || trimmed.startsWith("#EXT-X-KEY", ignoreCase = true)) {
-                val rewritten = Regex("""URI=["']([^"']+)["']""", RegexOption.IGNORE_CASE).replace(trimmed) { m ->
-                    val abs = resolveAbs(sourceUrl, m.groupValues[1])
-                    val proxied = buildSegProxyUrl(abs, ref, isFmp4 = true)
-                    """URI="$proxied""""
-                }
-                out.append(rewritten).append('\n')
-                continue
-            }
-
-            if (trimmed.startsWith("#EXT-X-MEDIA", ignoreCase = true)) {
-                val rewritten = Regex("""URI=["']([^"']+)["']""", RegexOption.IGNORE_CASE).replace(trimmed) { m ->
-                    val abs = resolveAbs(sourceUrl, m.groupValues[1])
-                    val proxied = if (abs.contains(".m3u8") || abs.contains("/SU/") || abs.contains("/ST/")) {
-                        buildPlaylistProxyUrl(abs, ref)
-                    } else {
-                        buildSegProxyUrl(abs, ref, isFmp4)
-                    }
-                    """URI="$proxied""""
-                }
-                out.append(rewritten).append('\n')
-                continue
-            }
-
-            if (i > 0 && lines[i - 1].trim().startsWith("#EXT-X-STREAM-INF", ignoreCase = true) && !trimmed.startsWith("#")) {
-                val abs = resolveAbs(sourceUrl, trimmed)
-                out.append(buildPlaylistProxyUrl(abs, ref)).append('\n')
-                continue
-            }
-
-            if (trimmed.startsWith("#")) {
-                out.append(trimmed).append('\n')
-                continue
-            }
-
-            val abs = resolveAbs(sourceUrl, trimmed)
-            out.append(buildSegProxyUrl(abs, ref, isFmp4)).append('\n')
-        }
-        return out.toString()
-    }
-
-    private fun sendSimpleError(out: BufferedOutputStream, code: Int, msg: String) {
-        val body = msg.toByteArray(Charsets.UTF_8)
-        val hdr = "HTTP/1.1 $code $msg\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n"
-        out.write(hdr.toByteArray(Charsets.US_ASCII))
-        out.write(body)
-        out.flush()
-    }
-
-    private fun handleClient(socket: Socket) {
-        try {
-            socket.soTimeout = 25_000
-            val input = BufferedInputStream(socket.getInputStream())
-            val out = BufferedOutputStream(socket.getOutputStream())
-
-            val headerBytes = ByteArrayOutputStream()
-            var prev = -1
-            while (true) {
-                val b = input.read()
-                if (b == -1) break
-                headerBytes.write(b)
-                if (b == '\n'.code) {
-                    if (prev == '\r'.code && headerBytes.size() >= 4) {
-                        val arr = headerBytes.toByteArray()
-                        val n = arr.size
-                        if (arr[n - 4] == '\r'.code.toByte() && arr[n - 3] == '\n'.code.toByte() && arr[n - 2] == '\r'.code.toByte() && arr[n - 1] == '\n'.code.toByte()) {
-                            break
-                        }
-                    } else if (prev == '\n'.code) {
-                        break
-                    }
-                }
-                prev = b
-                if (headerBytes.size() > 16_384) break
-            }
-
-            val rawHeaders = headerBytes.toString("UTF-8")
-            val headerLines = rawHeaders.split("\r\n", "\n").filter { it.isNotEmpty() }
-            if (headerLines.isEmpty()) return
-
-            val reqParts = headerLines[0].split(" ")
-            if (reqParts.size < 2) return
-            val method = reqParts[0].uppercase()
-            val fullTarget = reqParts[1]
-            val qIdx = fullTarget.indexOf('?')
-            val path = if (qIdx >= 0) fullTarget.substring(0, qIdx) else fullTarget
-            val queryMap = parseQuery(if (qIdx >= 0) fullTarget.substring(qIdx + 1) else null)
-
-            var rangeHdr: String? = null
-            for (hLine in headerLines.drop(1)) {
-                val colon = hLine.indexOf(':')
-                if (colon > 0 && hLine.substring(0, colon).trim().equals("Range", ignoreCase = true)) {
-                    rangeHdr = hLine.substring(colon + 1).trim()
-                }
-            }
-
-            val upstreamUrl = queryMap["u"]
-            val ref = queryMap["ref"] ?: "https://ssplay.net/"
-            if (upstreamUrl.isNullOrEmpty()) {
-                sendSimpleError(out, 400, "Bad Request")
-                return
-            }
-
-            if (path == "/playlist.m3u8") {
-                val rawM3u8 = fetchTextUpstream(upstreamUrl, ref)
-                if (!rawM3u8.contains("#EXTM3U")) {
-                    sendSimpleError(out, 502, "Invalid Upstream Playlist")
-                    return
-                }
-                val rewritten = rewriteM3u8(rawM3u8, upstreamUrl, ref).toByteArray(Charsets.UTF_8)
-                val respHdr = buildString {
-                    append("HTTP/1.1 200 OK\r\n")
-                    append("Content-Type: application/vnd.apple.mpegurl; charset=utf-8\r\n")
-                    append("Content-Length: ${rewritten.size}\r\n")
-                    append("Cache-Control: no-cache\r\n")
-                    append("Connection: close\r\n\r\n")
-                }
-                out.write(respHdr.toByteArray(Charsets.US_ASCII))
-                if (method != "HEAD") {
-                    out.write(rewritten)
-                }
-                out.flush()
-                return
-            }
-
-            if (path == "/seg.ts" || path == "/seg.mp4") {
-                val isTs = path == "/seg.ts"
-                val refOrigin = try {
-                    val u = URL(ref)
-                    "${u.protocol}://${u.host}"
-                } catch (_: Throwable) {
-                    "https://ssplay.net"
-                }
-
-                val conn = (URL(upstreamUrl).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 15_000
-                    readTimeout = 25_000
-                    instanceFollowRedirects = true
-                    requestMethod = if (method == "HEAD") "HEAD" else "GET"
-                    setRequestProperty("User-Agent", UA)
-                    setRequestProperty("Referer", ref)
-                    setRequestProperty("Origin", refOrigin)
-                    setRequestProperty("Accept", "*/*")
-                    if (!rangeHdr.isNullOrEmpty() && !rangeHdr.startsWith("bytes=0-")) {
-                        setRequestProperty("Range", rangeHdr)
-                    }
-                }
-
-                try {
-                    val code = conn.responseCode
-                    if (code !in 200..299) {
-                        sendSimpleError(out, code.coerceIn(400, 599), "Upstream Error")
-                        return
-                    }
-
-                    val outMime = if (isTs) "video/mp2t" else "video/mp4"
-                    val upstreamLen = conn.getHeaderField("Content-Length")?.toLongOrNull() ?: -1L
-                    val upstreamRange = conn.getHeaderField("Content-Range")
-
-                    if (method == "HEAD") {
-                        val hdr = buildString {
-                            append("HTTP/1.1 200 OK\r\n")
-                            append("Content-Type: $outMime\r\n")
-                            if (upstreamLen > 0) append("Content-Length: $upstreamLen\r\n")
-                            append("Accept-Ranges: bytes\r\n")
-                            append("Connection: close\r\n\r\n")
-                        }
-                        out.write(hdr.toByteArray(Charsets.US_ASCII))
-                        out.flush()
-                        return
-                    }
-
-                    val upstreamStream = BufferedInputStream(conn.inputStream, 65_536)
-                    val isOffsetRange = !rangeHdr.isNullOrEmpty() && !rangeHdr.startsWith("bytes=0-")
-                    val (initialBuf, initialLen) = readInitialChunk(upstreamStream, 8192)
-                    val stripOffset = if (!isOffsetRange) computeStripOffset(initialBuf, initialLen, isTs) else 0
-                    val adjustedLen = if (upstreamLen > stripOffset) upstreamLen - stripOffset else -1L
-
-                    val hdr = buildString {
-                        append("HTTP/1.1 ${if (code == 206 && stripOffset == 0) "206 Partial Content" else "200 OK"}\r\n")
-                        append("Content-Type: $outMime\r\n")
-                        if (adjustedLen > 0) append("Content-Length: $adjustedLen\r\n")
-                        if (code == 206 && stripOffset == 0 && !upstreamRange.isNullOrEmpty()) {
-                            append("Content-Range: $upstreamRange\r\n")
-                        }
-                        append("Accept-Ranges: bytes\r\n")
-                        append("Connection: close\r\n\r\n")
-                    }
-                    out.write(hdr.toByteArray(Charsets.US_ASCII))
-
-                    if (initialLen > stripOffset) {
-                        out.write(initialBuf, stripOffset, initialLen - stripOffset)
-                    }
-
-                    val copyBuf = ByteArray(65_536)
-                    while (true) {
-                        val n = upstreamStream.read(copyBuf)
-                        if (n <= 0) break
-                        out.write(copyBuf, 0, n)
-                    }
-                    out.flush()
-                } finally {
-                    conn.disconnect()
-                }
-                return
-            }
-
-            sendSimpleError(out, 404, "Not Found")
-        } catch (_: Throwable) {
-        } finally {
-            try {
-                socket.close()
-            } catch (_: Throwable) {}
-        }
+        return if (isTsHint) "video/mp2t" else "video/mp4"
     }
 }
 
-class SSPlayExtractor : ExtractorApi() {
+/**
+ * OkHttp Interceptor tích hợp trực tiếp vào Cloudstream OkHttpDataSource thông qua MainAPI.getVideoInterceptor:
+ * - Bỏ qua CronetDataSource & HttpURLConnection, dùng trực tiếp app.baseClient (DoH DNS + Conscrypt TLS + HTTP/2).
+ * - Tự động chuẩn hóa Content-Type playlist (.html -> application/vnd.apple.mpegurl).
+ * - Bóc PNG header giả trên TikTok CDN (/ST/) và đổi Content-Type segment (.image/.png -> video/mp2t hoặc video/mp4)
+ *   theo luồng streaming zero-copy, hỗ trợ đầy đủ cả Range resume của SimpleCache/ExoPlayer.
+ */
+class SSPlayOkHttpInterceptor : Interceptor {
+    private fun createBytesBody(bytes: ByteArray, mimeType: String): ResponseBody {
+        val buf = Buffer().write(bytes)
+        val mt = mimeType.toMediaTypeOrNull()
+        return object : ResponseBody() {
+            override fun contentType(): MediaType? = mt
+            override fun contentLength(): Long = bytes.size.toLong()
+            override fun source(): BufferedSource = buf
+        }
+    }
+
+    private fun wrapSourceBody(src: BufferedSource, mimeType: String, len: Long): ResponseBody {
+        val mt = mimeType.toMediaTypeOrNull()
+        return object : ResponseBody() {
+            override fun contentType(): MediaType? = mt
+            override fun contentLength(): Long = len
+            override fun source(): BufferedSource = src
+        }
+    }
+
+    private fun probeStripOffset(cleanUrl: String, isTsHint: Boolean): Int {
+        return try {
+            val probeReq = Request.Builder()
+                .url(cleanUrl)
+                .header("Referer", "https://ssplay.net/")
+                .header("Origin", "https://ssplay.net")
+                .header("User-Agent", SSPlayStreamHelper.UA)
+                .header("Range", "bytes=0-2047")
+                .build()
+            app.baseClient.newCall(probeReq).execute().use { pr ->
+                val prBody: ResponseBody? = pr.body
+                if (!pr.isSuccessful || prBody == null) return 0
+                val src = prBody.source()
+                val buf = ByteArray(2048)
+                var total = 0
+                while (total < buf.size) {
+                    val n = src.read(buf, total, buf.size - total)
+                    if (n <= 0) break
+                    total += n
+                    if (total >= 16 && !SSPlayStreamHelper.startsWithPng(buf, total)) break
+                    if (total >= 64 && SSPlayStreamHelper.findPattern(buf, total, SSPlayStreamHelper.PNG_IEND_CRC) >= 0) break
+                }
+                SSPlayStreamHelper.computeStripOffset(buf, total, isTsHint)
+            }
+        } catch (_: Throwable) {
+            0
+        }
+    }
+
+    override fun intercept(chain: Interceptor.Chain): Response {
+        val origReq = chain.request()
+        val rawUrlStr = origReq.url.toString()
+
+        val isSegment = rawUrlStr.contains("blv_seg=")
+        val isPlaylist = !isSegment && (
+            rawUrlStr.contains("blv_ssplay=") ||
+                rawUrlStr.contains("ssplay.net/ST/", ignoreCase = true) ||
+                rawUrlStr.contains("ssplay.net/SU/", ignoreCase = true)
+            )
+
+        if (!isPlaylist && !isSegment) {
+            return chain.proceed(origReq)
+        }
+
+        val cleanUrlStr = SSPlayStreamHelper.stripMarkerParams(rawUrlStr)
+
+        if (isPlaylist) {
+            val cached = SSPlayStreamCache.getPlaylist(cleanUrlStr)
+            if (cached != null && origReq.method.equals("GET", ignoreCase = true)) {
+                val outBytes = cached.toByteArray(Charsets.UTF_8)
+                return Response.Builder()
+                    .request(origReq)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .header("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8")
+                    .header("Content-Length", outBytes.size.toString())
+                    .header("Cache-Control", "no-store")
+                    .body(createBytesBody(outBytes, "application/vnd.apple.mpegurl; charset=utf-8"))
+                    .build()
+            }
+
+            val upReq = origReq.newBuilder()
+                .url(cleanUrlStr)
+                .header("Referer", "https://ssplay.net/")
+                .header("Origin", "https://ssplay.net")
+                .header("User-Agent", SSPlayStreamHelper.UA)
+                .build()
+            val resp = chain.proceed(upReq)
+            val origBody: ResponseBody? = resp.body
+            if (!resp.isSuccessful || origReq.method.equals("HEAD", ignoreCase = true) || origBody == null) {
+                return resp.newBuilder()
+                    .request(origReq)
+                    .header("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8")
+                    .build()
+            }
+
+            val rawText = try {
+                origBody.string()
+            } finally {
+                try {
+                    resp.close()
+                } catch (_: Throwable) {}
+            }
+
+            if (!rawText.contains("#EXTM3U")) {
+                val errBytes = rawText.toByteArray(Charsets.UTF_8)
+                return Response.Builder()
+                    .request(origReq)
+                    .protocol(resp.protocol)
+                    .code(502)
+                    .message("Invalid Upstream Playlist")
+                    .header("Content-Type", "text/plain; charset=utf-8")
+                    .body(createBytesBody(errBytes, "text/plain; charset=utf-8"))
+                    .build()
+            }
+
+            val rewritten = SSPlayStreamHelper.rewriteM3u8(rawText, cleanUrlStr)
+            SSPlayStreamCache.putPlaylist(cleanUrlStr, rewritten)
+            val outBytes = rewritten.toByteArray(Charsets.UTF_8)
+            return Response.Builder()
+                .request(origReq)
+                .protocol(resp.protocol)
+                .code(200)
+                .message("OK")
+                .header("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8")
+                .header("Content-Length", outBytes.size.toString())
+                .header("Cache-Control", "no-store")
+                .body(createBytesBody(outBytes, "application/vnd.apple.mpegurl; charset=utf-8"))
+                .build()
+        }
+
+        // Nhánh xử lý segment video (/ST/ TikTok .image hoặc /SU/ fMP4 .png)
+        val isTsHint = rawUrlStr.contains("blv_seg=ts", ignoreCase = true)
+        val inRange = origReq.header("Range")
+        val rangeMatch = if (!inRange.isNullOrEmpty()) {
+            Regex("""bytes=(\d+)-(\d*)""", RegexOption.IGNORE_CASE).find(inRange)
+        } else {
+            null
+        }
+        val reqStart = rangeMatch?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+        val reqEnd = rangeMatch?.groupValues?.get(2)?.toLongOrNull()
+
+        if (reqStart == 0L && reqEnd == null) {
+            val upReq = origReq.newBuilder()
+                .url(cleanUrlStr)
+                .header("Referer", "https://ssplay.net/")
+                .header("Origin", "https://ssplay.net")
+                .header("User-Agent", SSPlayStreamHelper.UA)
+                .removeHeader("Range")
+                .build()
+
+            val resp = chain.proceed(upReq)
+            val origBody: ResponseBody? = resp.body
+            if (!resp.isSuccessful || origReq.method.equals("HEAD", ignoreCase = true) || origBody == null) {
+                return resp.newBuilder()
+                    .request(origReq)
+                    .header("Content-Type", if (isTsHint) "video/mp2t" else "video/mp4")
+                    .build()
+            }
+
+            val rawSource = origBody.source()
+            val peek = rawSource.peek()
+            val peekBuf = ByteArray(8192)
+            var peekLen = 0
+            while (peekLen < peekBuf.size) {
+                val n = peek.read(peekBuf, peekLen, peekBuf.size - peekLen)
+                if (n <= 0) break
+                peekLen += n
+                if (peekLen >= 16 && !SSPlayStreamHelper.startsWithPng(peekBuf, peekLen)) break
+                if (peekLen >= 64 && SSPlayStreamHelper.findPattern(peekBuf, peekLen, SSPlayStreamHelper.PNG_IEND_CRC) >= 0) break
+            }
+
+            val stripOffset = SSPlayStreamHelper.computeStripOffset(peekBuf, peekLen, isTsHint)
+            SSPlayStreamCache.putStripOffset(cleanUrlStr, stripOffset)
+            val outMime = SSPlayStreamHelper.detectMime(peekBuf, peekLen, stripOffset, isTsHint)
+
+            if (stripOffset > 0 && peekLen >= stripOffset) {
+                rawSource.skip(stripOffset.toLong())
+            }
+
+            val origLen = origBody.contentLength()
+            val adjustedLen = if (origLen > stripOffset) origLen - stripOffset else -1L
+            val wrappedBody = wrapSourceBody(rawSource, outMime, adjustedLen)
+
+            val rb = resp.newBuilder()
+                .request(origReq)
+                .header("Content-Type", outMime)
+                .body(wrappedBody)
+            if (adjustedLen >= 0) {
+                rb.header("Content-Length", adjustedLen.toString())
+            } else {
+                rb.removeHeader("Content-Length")
+            }
+            if (stripOffset > 0) {
+                rb.removeHeader("Content-Encoding")
+            }
+            return rb.build()
+        }
+
+        // Nhánh xử lý Range có offset > 0 hoặc có giới hạn byte cuối (CacheDataSource resume/seek)
+        val stripOffset = SSPlayStreamCache.getStripOffset(cleanUrlStr)
+            ?: probeStripOffset(cleanUrlStr, isTsHint).also { SSPlayStreamCache.putStripOffset(cleanUrlStr, it) }
+
+        val upStart = reqStart + stripOffset
+        val upRange = if (reqEnd != null) "bytes=$upStart-${reqEnd + stripOffset}" else "bytes=$upStart-"
+
+        val upReq = origReq.newBuilder()
+            .url(cleanUrlStr)
+            .header("Referer", "https://ssplay.net/")
+            .header("Origin", "https://ssplay.net")
+            .header("User-Agent", SSPlayStreamHelper.UA)
+            .header("Range", upRange)
+            .build()
+
+        val resp = chain.proceed(upReq)
+        val origBody: ResponseBody? = resp.body
+        val outMime = if (isTsHint) "video/mp2t" else "video/mp4"
+        if (!resp.isSuccessful || origBody == null) {
+            return resp.newBuilder()
+                .request(origReq)
+                .header("Content-Type", outMime)
+                .build()
+        }
+
+        val rawSource = origBody.source()
+        if (resp.code == 206) {
+            val origLen = origBody.contentLength()
+            val wrappedBody = wrapSourceBody(rawSource, outMime, origLen)
+            val rb = resp.newBuilder()
+                .request(origReq)
+                .header("Content-Type", outMime)
+                .body(wrappedBody)
+
+            val origCr = resp.header("Content-Range")
+            if (stripOffset > 0 && !origCr.isNullOrEmpty()) {
+                val crMatch = Regex("""bytes\s+(\d+)-(\d+)/(\d+|\*)""", RegexOption.IGNORE_CASE).find(origCr)
+                if (crMatch != null) {
+                    val x = (crMatch.groupValues[1].toLongOrNull() ?: upStart) - stripOffset
+                    val y = (crMatch.groupValues[2].toLongOrNull() ?: upStart) - stripOffset
+                    val zRaw = crMatch.groupValues[3]
+                    val zStr = if (zRaw == "*") "*" else {
+                        ((zRaw.toLongOrNull() ?: 0L) - stripOffset).coerceAtLeast(0L).toString()
+                    }
+                    rb.header("Content-Range", "bytes ${x.coerceAtLeast(0L)}-${y.coerceAtLeast(0L)}/$zStr")
+                }
+            }
+            return rb.build()
+        }
+
+        // Nếu server bỏ qua Range và trả 200 từ byte 0 (VD: pages.dev): nhảy tới đúng reqStart + stripOffset
+        val skipTotal = reqStart + stripOffset
+        var remaining = skipTotal
+        val scratch = ByteArray(8192)
+        while (remaining > 0L) {
+            val toRead = minOf(remaining, scratch.size.toLong()).toInt()
+            val n = rawSource.read(scratch, 0, toRead)
+            if (n <= 0) break
+            remaining -= n
+        }
+        val origLen = origBody.contentLength()
+        val remLen = if (origLen > skipTotal) origLen - skipTotal else -1L
+        val wrappedBody = wrapSourceBody(rawSource, outMime, remLen)
+        val rb = resp.newBuilder()
+            .request(origReq)
+            .header("Content-Type", outMime)
+            .body(wrappedBody)
+        if (remLen >= 0) {
+            rb.header("Content-Length", remLen.toString())
+        } else {
+            rb.removeHeader("Content-Length")
+        }
+        if (reqStart > 0L && remLen > 0L) {
+            rb.code(206)
+                .message("Partial Content")
+                .header("Content-Range", "bytes $reqStart-${reqStart + remLen - 1}/${reqStart + remLen}")
+        }
+        return rb.build()
+    }
+}
+
+class SSPlayExtractor(private val providerSourceName: String? = null) : ExtractorApi() {
     override val name = "SSPlay"
     override val mainUrl = "https://ssplay.net"
     override val requiresReferer = true
 
-    private val userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    private val userAgent = SSPlayStreamHelper.UA
 
     private fun unPackDeanEdwards(code: String): String {
         try {
@@ -500,7 +556,8 @@ class SSPlayExtractor : ExtractorApi() {
                     "Origin" to "https://ssplay.net",
                     "User-Agent" to userAgent,
                     "Range" to "bytes=0-1023"
-                )
+                ),
+                timeout = 15L
             )
             val ok = res.isSuccessful
             try {
@@ -533,7 +590,8 @@ class SSPlayExtractor : ExtractorApi() {
                     "Referer" to "https://ssplay.net/",
                     "Origin" to "https://ssplay.net",
                     "User-Agent" to userAgent
-                )
+                ),
+                timeout = 15L
             ).text
 
             if (!playlist.contains("#EXTM3U")) {
@@ -551,12 +609,14 @@ class SSPlayExtractor : ExtractorApi() {
                         val nextUrl = lines.getOrNull(i + 1)?.trim() ?: continue
                         if (nextUrl.isEmpty() || nextUrl.startsWith("#")) continue
 
-                        val height = Regex("""RESOLUTION=\d+x(\d+)""").find(line)?.groupValues?.get(1)?.toIntOrNull()
-                            ?: Regex("""NAME=["']?(\d+)p?["']?""").find(line)?.groupValues?.get(1)?.toIntOrNull()
-                            ?: 0
+                        val resMatch = Regex("""RESOLUTION=(\d+)x(\d+)""").find(line)
+                        val w = resMatch?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                        val h = resMatch?.groupValues?.get(2)?.toIntOrNull() ?: 0
+                        val nameH = Regex("""NAME=["']?(\d+)p?["']?""").find(line)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                        val effectiveHeight = maxOf(h, if (w >= 1920) 1080 else 0, nameH)
 
-                        if (height >= 1080 && height > bestHeight) {
-                            bestHeight = height
+                        if (effectiveHeight >= 1080 && effectiveHeight > bestHeight) {
+                            bestHeight = effectiveHeight
                             bestUrl = resolveRelativeUrl(streamUrl, nextUrl)
                         }
                     }
@@ -579,7 +639,8 @@ class SSPlayExtractor : ExtractorApi() {
                         "Referer" to "https://ssplay.net/",
                         "Origin" to "https://ssplay.net",
                         "User-Agent" to userAgent
-                    )
+                    ),
+                    timeout = 15L
                 ).text
             } else {
                 finalPlaylistText = playlist
@@ -597,18 +658,25 @@ class SSPlayExtractor : ExtractorApi() {
             return false
         }
 
-        SSPlayLocalProxy.cachePlaylist(finalUrl, finalPlaylistText)
-        val localProxiedM3u8 = SSPlayLocalProxy.buildPlaylistProxyUrl(finalUrl, "https://ssplay.net/")
+        // Viết lại & cache playlist vào SSPlayStreamCache để SSPlayOkHttpInterceptor phục vụ trực tiếp qua OkHttpDataSource
+        val rewrittenPlaylist = SSPlayStreamHelper.rewriteM3u8(finalPlaylistText, finalUrl)
+        SSPlayStreamCache.putPlaylist(finalUrl, rewrittenPlaylist)
+        val markedM3u8Url = SSPlayStreamHelper.markPlaylistUrl(finalUrl)
 
         callback.invoke(
             newExtractorLink(
-                source = name,
+                source = providerSourceName ?: "BLVXYZ",
                 name = "Server SS (SSPlay) - 1080p FHD",
-                url = localProxiedM3u8,
+                url = markedM3u8Url,
                 type = ExtractorLinkType.M3U8
             ) {
                 this.referer = "https://ssplay.net/"
                 this.quality = detectedQuality
+                this.headers = mapOf(
+                    "Referer" to "https://ssplay.net/",
+                    "Origin" to "https://ssplay.net",
+                    "User-Agent" to userAgent
+                )
             }
         )
         return true
@@ -632,8 +700,9 @@ class SSPlayExtractor : ExtractorApi() {
         // 3. Giải mã Dean Edwards Packer (duyệt qua tất cả các source 1080p+)
         val packedMatches = Regex("""eval\(function\(p,a,c,k,e,d\)[\s\S]*?split\(['"]\|['"]\)\)\)""").findAll(html).toList()
         for (match in packedMatches) {
-            val unpacked = unPackDeanEdwards(match.value)
-            if (unpacked.isEmpty()) continue
+            val rawUnpacked = unPackDeanEdwards(match.value)
+            if (rawUnpacked.isEmpty()) continue
+            val unpacked = rawUnpacked.replace("\\/", "/")
 
             // Thử bắt từng cặp object source {file, label} nếu có nhiều mức chất lượng
             val sourceBlocks = Regex("""\{[^{}]*["']file["']\s*:\s*["']([^"']+)["'][^{}]*\}""").findAll(unpacked).toList()
@@ -673,7 +742,7 @@ class SSPlayExtractor : ExtractorApi() {
         )
 
         val response = try {
-            app.get(targetUrl, headers = headers).text
+            app.get(targetUrl, headers = headers, timeout = 15L).text
         } catch (_: Throwable) {
             return
         }
@@ -690,7 +759,8 @@ class SSPlayExtractor : ExtractorApi() {
                     headers = mapOf(
                         "Referer" to targetUrl,
                         "User-Agent" to userAgent
-                    )
+                    ),
+                    timeout = 15L
                 ).text
                 extractStreamFromHtml(childHtml, callback)
             } catch (_: Throwable) {}
