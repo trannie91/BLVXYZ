@@ -2,7 +2,7 @@ android {
     namespace = "com.blvxyz"
 }
 
-version = 11
+version = 12
 
 cloudstream {
     authors = listOf("BLVXYZ")
