@@ -2,6 +2,7 @@ package com.blvxyz
 
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
+import okhttp3.Interceptor
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.Jsoup
@@ -606,9 +607,11 @@ class BLVXYZProvider : MainAPI() {
                     if (line.startsWith("#EXT-X-STREAM-INF")) {
                         val nextUrl = lines.getOrNull(i + 1)?.trim() ?: continue
                         if (nextUrl.isEmpty() || nextUrl.startsWith("#")) continue
-                        val h = Regex("""RESOLUTION=\d+x(\d+)""").find(line)?.groupValues?.get(1)?.toIntOrNull()
-                            ?: Regex("""NAME=["']?(\d+)p?["']?""").find(line)?.groupValues?.get(1)?.toIntOrNull()
-                            ?: 0
+                        val resMatch = Regex("""RESOLUTION=(\d+)x(\d+)""").find(line)
+                        val w = resMatch?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                        val rawH = resMatch?.groupValues?.get(2)?.toIntOrNull() ?: 0
+                        val nameH = Regex("""NAME=["']?(\d+)p?["']?""").find(line)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                        val h = maxOf(rawH, if (w >= 1920) 1080 else 0, nameH)
                         if (h >= 1080 && h > bestHeight) {
                             bestHeight = h
                             bestSub = if (nextUrl.startsWith("http")) nextUrl else java.net.URL(java.net.URL(m3u8Url), nextUrl).toString()
@@ -639,6 +642,14 @@ class BLVXYZProvider : MainAPI() {
                 }
             )
         } catch (_: Throwable) {}
+    }
+
+    override fun getVideoInterceptor(extractorLink: ExtractorLink): Interceptor? {
+        val url = extractorLink.url
+        if (url.contains("blv_ssplay=") || url.contains("blv_seg=") || url.contains("ssplay.net", ignoreCase = true)) {
+            return SSPlayOkHttpInterceptor()
+        }
+        return null
     }
 
     override suspend fun loadLinks(
@@ -745,7 +756,7 @@ class BLVXYZProvider : MainAPI() {
                         }
                     }
                     lowerUrl.contains("ssplay.net") -> {
-                        SSPlayExtractor().getUrl(embedUrl, watchRef, subtitleCallback, fhdCallback)
+                        SSPlayExtractor(providerSourceName = name).getUrl(embedUrl, watchRef, subtitleCallback, fhdCallback)
                     }
                     lowerUrl.contains("ok.ru") -> {
                         OkRuExtractor().getUrl(embedUrl, watchRef, subtitleCallback, fhdCallback)
